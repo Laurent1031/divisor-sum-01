@@ -64,27 +64,26 @@ def is_prime(n):
     return True
 
 
-_PM1_EXPONENT = None
+_PM1_EXPONENTS = {}
 
 
-def pm1_probe(n):
-    """One Pollard p-1 stage-1 shot at n, bound 1500.
+def pm1_probe(n, bound=1500):
+    """One Pollard p-1 stage-1 shot at n with the given bound.
 
-    pow() runs in C, so raising 2 to lcm(1..1500) modulo n is far
+    pow() runs in C, so raising 2 to lcm(1..bound) modulo n is far
     cheaper than the rho steps it can replace: it splits n whenever
     some prime factor p of n has p - 1 with no prime-power divisor
-    above 1500, which random 30-bit primes satisfy surprisingly
-    often.  The exponent is built once, on first use.  Returns a
-    proper factor, or 0 when the shot misses (including the case
-    where every factor is caught at once and the gcd is n itself).
+    above the bound, which random 30-bit primes satisfy surprisingly
+    often.  Each bound's exponent is built once, on first use, and
+    cached.  Returns a proper factor, or 0 when the shot misses
+    (including the case where every factor is caught at once and
+    the gcd is n itself).
     """
-    global _PM1_EXPONENT
-    exponent = _PM1_EXPONENT
+    exponent = _PM1_EXPONENTS.get(bound)
     if exponent is None:
-        bound = 1500
         sieve = bytearray(b"\x01") * (bound + 1)
         sieve[0:2] = b"\x00\x00"
-        for i in range(2, 39):
+        for i in range(2, isqrt(bound) + 1):
             if sieve[i]:
                 sieve[i * i:bound + 1:i] = \
                     b"\x00" * ((bound - i * i) // i + 1)
@@ -95,7 +94,7 @@ def pm1_probe(n):
                 while power * p <= bound:
                     power *= p
                 exponent *= power
-        _PM1_EXPONENT = exponent
+        _PM1_EXPONENTS[bound] = exponent
     g = gcd(pow(2, exponent, n) - 1, n)
     return g if 1 < g < n else 0
 
@@ -108,14 +107,18 @@ def rho_factor(n):
     factor do not stall this; a failed attempt retries with the next
     constant.  Differences are accumulated eight at a time before a
     modular reduction, and a gcd is taken every 64 steps.  Once the
-    search window reaches 512 on a large n, one p-1 probe is fired:
-    easy factors are already found by then, and for the hard
-    semiprimes that remain the probe pays for itself many times
-    over when it lands.
+    search window reaches 512 on a large n, a p-1 probe with bound
+    1500 is fired: easy factors are already found by then, and for
+    the hard semiprimes that remain the probe pays for itself many
+    times over when it lands.  If rho is still running when the
+    window reaches 2048 and n is larger still, a second, wider
+    probe with bound 4000 follows; surviving that long means the
+    smallest factor is likely big enough that the wider shot's
+    extra reach is worth its higher price.
     """
     c = 1 + (n >> 32) % 999983
     y0 = 2 + n % 999983
-    probed = False
+    probes_fired = 0
     while True:
         y = y0 % n
         r = 1
@@ -124,9 +127,14 @@ def rho_factor(n):
         x = y
         ys = y
         while g == 1 and r <= 1048576:
-            if r == 512 and not probed and n > (1 << 48):
-                probed = True
-                d = pm1_probe(n)
+            if r == 512 and probes_fired == 0 and n > (1 << 48):
+                probes_fired = 1
+                d = pm1_probe(n, 1500)
+                if d:
+                    return d
+            elif r == 2048 and probes_fired == 1 and n > (1 << 54):
+                probes_fired = 2
+                d = pm1_probe(n, 4000)
                 if d:
                     return d
             x = y
