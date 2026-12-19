@@ -64,6 +64,42 @@ def is_prime(n):
     return True
 
 
+_PM1_EXPONENT = None
+
+
+def pm1_probe(n):
+    """One Pollard p-1 stage-1 shot at n, bound 1500.
+
+    pow() runs in C, so raising 2 to lcm(1..1500) modulo n is far
+    cheaper than the rho steps it can replace: it splits n whenever
+    some prime factor p of n has p - 1 with no prime-power divisor
+    above 1500, which random 30-bit primes satisfy surprisingly
+    often.  The exponent is built once, on first use.  Returns a
+    proper factor, or 0 when the shot misses (including the case
+    where every factor is caught at once and the gcd is n itself).
+    """
+    global _PM1_EXPONENT
+    exponent = _PM1_EXPONENT
+    if exponent is None:
+        bound = 1500
+        sieve = bytearray(b"\x01") * (bound + 1)
+        sieve[0:2] = b"\x00\x00"
+        for i in range(2, 39):
+            if sieve[i]:
+                sieve[i * i:bound + 1:i] = \
+                    b"\x00" * ((bound - i * i) // i + 1)
+        exponent = 1
+        for p in range(2, bound + 1):
+            if sieve[p]:
+                power = p
+                while power * p <= bound:
+                    power *= p
+                exponent *= power
+        _PM1_EXPONENT = exponent
+    g = gcd(pow(2, exponent, n) - 1, n)
+    return g if 1 < g < n else 0
+
+
 def rho_factor(n):
     """Return a nontrivial factor of composite n (Pollard-Brent).
 
@@ -71,10 +107,15 @@ def rho_factor(n):
     numbers built to make x^2+1 from 2 close its cycle without a
     factor do not stall this; a failed attempt retries with the next
     constant.  Differences are accumulated eight at a time before a
-    modular reduction, and a gcd is taken every 128 steps.
+    modular reduction, and a gcd is taken every 64 steps.  Once the
+    search window reaches 512 on a large n, one p-1 probe is fired:
+    easy factors are already found by then, and for the hard
+    semiprimes that remain the probe pays for itself many times
+    over when it lands.
     """
     c = 1 + (n >> 32) % 999983
     y0 = 2 + n % 999983
+    probed = False
     while True:
         y = y0 % n
         r = 1
@@ -83,6 +124,11 @@ def rho_factor(n):
         x = y
         ys = y
         while g == 1 and r <= 1048576:
+            if r == 512 and not probed and n > (1 << 48):
+                probed = True
+                d = pm1_probe(n)
+                if d:
+                    return d
             x = y
             rem = r
             while rem >= 16:
@@ -118,7 +164,7 @@ def rho_factor(n):
             k = 0
             while k < r and g == 1:
                 ys = y
-                lim = 128 if r - k > 128 else r - k
+                lim = 64 if r - k > 64 else r - k
                 i = 0
                 while i + 8 <= lim:
                     y = (y * y + c) % n
@@ -144,7 +190,7 @@ def rho_factor(n):
                     q = q * (x - y) % n
                     i += 1
                 g = gcd(q, n)
-                k += 128
+                k += 64
             r <<= 1
         if g == n:
             # Backtrack through the last batch one step at a time.
@@ -180,6 +226,11 @@ def factor_dict(n, known_composite=False, root=None):
         m, mult, composite, r = stack.pop()
         if m == 1:
             continue
+        if m < 1018081:
+            # Coprime to every prime <= 1000 and below 1009**2, so
+            # no two prime factors can fit: m itself is prime.
+            factors[m] = factors.get(m, 0) + mult
+            continue
         if r is None:
             r = isqrt(m)
             if r * r == m:
@@ -199,7 +250,7 @@ def factor_dict(n, known_composite=False, root=None):
         a = r + 1
         b2 = a * a - m
         d = 0
-        for _ in range(16):
+        for _ in range(8):
             br = isqrt(b2)
             if br * br == b2:
                 d = a - br
@@ -269,6 +320,9 @@ def sigma(x):
                 result *= (p ** (e + 1) - 1) // (p - 1)
     if n == 1:
         return result
+    if n < 1018081:
+        # Same 1009**2 argument as in factor_dict: n is prime.
+        return result * (n + 1)
     r = isqrt(n)
     if r * r == n:
         factors = factor_dict(r)
